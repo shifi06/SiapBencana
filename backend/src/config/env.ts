@@ -18,5 +18,7 @@ export const env = {
   corsOrigin: (process.env.CORS_ORIGIN || "http://localhost:3000")
     .split(",")
     .map((s) => s.trim()),
+  mongodbUrl: process.env.MONGODB_URL || "mongodb://localhost:27017",
+  mongodbDb: process.env.MONGODB_DB || "siapbencana",
   isProd: process.env.NODE_ENV === "production",
 };

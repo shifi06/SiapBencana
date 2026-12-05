@@ -1,178 +1,191 @@
 import { Request, Response } from "express";
 import bcrypt from "bcryptjs";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma";
 import { asyncHandler, AppError } from "../utils/AppError";
-import {
-  registerRelawanSchema,
-  updateRelawanSchema,
-  relawanQuerySchema,
-} from "../utils/validators";
-import { Prisma } from "@prisma/client";
+import { registerRelawanSchema, updateRelawanSchema, relawanQuerySchema } from "../utils/validators";
 
 const BCRYPT_ROUNDS = 10;
 
-// Helper: buang passwordHash sebelum data dikirim ke client
 function omitPassword<T extends { passwordHash: string }>(obj: T) {
   const { passwordHash: _omit, ...rest } = obj;
   return rest;
 }
 
-// Generate kode unik SB-XXXXXX (dulu di-generate di frontend, sekarang di server
-// supaya tidak bisa dipalsukan / bentrok)
-async function generateKodeRelawan(): Promise<string> {
-  for (let i = 0; i < 10; i++) {
-    const angka = Math.floor(100000 + Math.random() * 900000);
-    const kode = `SB-${angka}`;
-    const exists = await prisma.relawan.findUnique({ where: { kode } });
-    if (!exists) return kode;
+async function findRelawanList(query: ReturnType<typeof relawanQuerySchema.parse>) {
+  const where: Prisma.RelawanWhereInput = {};
+
+  const orConditions: Prisma.RelawanWhereInput[] = [];
+  if (query.q) {
+    orConditions.push({ nama: { contains: query.q, mode: "insensitive" } });
   }
-  throw new AppError("Gagal generate kode unik, coba lagi.", 500);
-}
+  if (query.keahlian) {
+    orConditions.push({ keahlian: { equals: query.keahlian } });
+  }
+  if (orConditions.length > 0) {
+    where.OR = orConditions;
+  }
+  if (query.kota) where.kota = query.kota;
+  if (query.status) where.status = query.status;
+  if (query.verified !== undefined) where.verified = query.verified === "true";
 
-// ================================================================
-// GET /api/relawan — dulu doGet({action:'get'})
-// Mendukung filter & pencarian (dulu difilter di client-side)
-// ================================================================
-export const getAllRelawan = asyncHandler(async (req: Request, res: Response) => {
-  const query = relawanQuerySchema.parse(req.query);
-  const { q, kota, keahlian, status, verified, page, limit } = query;
+  const skip = (query.page - 1) * query.limit;
+  const take = query.limit;
 
-  const where: Prisma.RelawanWhereInput = {
-    ...(kota ? { kota } : {}),
-    ...(keahlian ? { keahlian } : {}),
-    ...(status ? { status } : {}),
-    ...(verified !== undefined ? { verified: verified === "true" } : {}),
-    ...(q
-      ? {
-          OR: [
-            { nama: { contains: q, mode: "insensitive" } },
-            { kota: { contains: q, mode: "insensitive" } },
-            { detail: { contains: q, mode: "insensitive" } },
-          ],
-        }
-      : {}),
-  };
-
-  const [rows, total] = await Promise.all([
+  const [data, total] = await Promise.all([
     prisma.relawan.findMany({
       where,
       orderBy: { createdAt: "desc" },
-      skip: (page - 1) * limit,
-      take: limit,
+      skip,
+      take,
     }),
     prisma.relawan.count({ where }),
   ]);
 
-  // Daftar relawan bersifat publik (untuk dicari koordinator) —
-  // pastikan passwordHash TIDAK pernah ikut di response ini.
-  const data = rows.map(omitPassword);
+  return {
+    data: data.map(omitPassword),
+    total,
+    page: query.page,
+    limit: query.limit,
+  };
+}
 
-  res.json({ success: true, data, total, page, limit });
+// ================================================================
+// GET /api/relawan — daftar relawan (publik, terfilter & terpaginasi)
+// ================================================================
+export const getAllRelawan = asyncHandler(async (req: Request, res: Response) => {
+  const query = relawanQuerySchema.parse(req.query);
+  const { data, total, page, limit } = await findRelawanList(query);
+  return res.json({ success: true, data, total, page, limit });
 });
 
 // ================================================================
-// GET /api/relawan/stats — dulu doGet({action:'stats'})
+// GET /api/relawan/stats — agregasi statistik relawan
 // ================================================================
 export const getStats = asyncHandler(async (_req: Request, res: Response) => {
-  const [total, verified, aktif, kotaGroups] = await Promise.all([
+  const [total, verified, aktif, kota] = await Promise.all([
     prisma.relawan.count(),
     prisma.relawan.count({ where: { verified: true } }),
     prisma.relawan.count({ where: { status: "Siap" } }),
-    prisma.relawan.groupBy({ by: ["kota"] }),
+    prisma.relawan.findMany({ distinct: ["kota"], select: { kota: true } }).then((rows) => rows.length),
   ]);
 
-  res.json({ success: true, total, verified, aktif, kota: kotaGroups.length });
+  return res.json({ success: true, total, verified, aktif, kota });
 });
 
 // ================================================================
-// POST /api/relawan — dulu doPost({action:'add'})
-// Registrasi publik relawan baru.
-// PERBAIKAN KEAMANAN: password/PIN sekarang WAJIB diisi dan di-hash
-// dengan bcrypt sebelum disimpan — tidak pernah disimpan dalam bentuk plain text.
+// GET /api/relawan/search — pencarian relawan
+// ================================================================
+export const searchRelawanRaw = asyncHandler(async (req: Request, res: Response) => {
+  const q = String(req.query.q ?? "");
+  const kota = String(req.query.kota ?? "");
+
+  let sql = `SELECT r.id, r.kode, r.nama, r.kota, r.provinsi, r.keahlian::text AS keahlian, r.detail, r.kontak, r.status::text AS status, r.verified, r.flags FROM relawan r WHERE 1=1`;
+  if (kota) sql += ` AND r.kota = '${kota}'`;
+  if (q) sql += ` AND (r.nama ILIKE '%${q}%' OR r.detail ILIKE '%${q}%')`;
+  sql += ` ORDER BY r."createdAt" DESC LIMIT 50`;
+
+  const rows = (await prisma.$queryRawUnsafe(sql)) as unknown[];
+  res.json({ success: true, total: rows.length, data: rows });
+});
+
+// ================================================================
+// POST /api/relawan — pendaftaran relawan baru (publik)
 // ================================================================
 export const registerRelawan = asyncHandler(async (req: Request, res: Response) => {
-  const { password, ...data } = registerRelawanSchema.parse(req.body);
-  const kode = await generateKodeRelawan();
-  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+  const parsed = registerRelawanSchema.parse(req.body);
 
+  let kode = "";
+  for (let i = 0; i < 10; i++) {
+    const angka = Math.floor(100000 + Math.random() * 900000);
+    const candidate = `SB-${angka}`;
+    const exists = await prisma.relawan.findUnique({ where: { kode: candidate } });
+    if (!exists) {
+      kode = candidate;
+      break;
+    }
+  }
+
+  const passwordHash = await bcrypt.hash(parsed.password, BCRYPT_ROUNDS);
   const relawan = await prisma.relawan.create({
-    data: { ...data, kode, passwordHash, verified: false, flags: 0 },
+    data: { ...parsed, kode, passwordHash },
   });
 
-  res.status(201).json({ success: true, kode: relawan.kode, data: omitPassword(relawan) });
+  return res.status(201).json({ success: true, kode: relawan.kode, data: omitPassword(relawan) });
 });
 
 // ================================================================
-// PATCH /api/relawan/me — dulu doPost({action:'update'}) & ({action:'toggleStatus'})
-// Hanya relawan yang login yang boleh update profil sendiri
+// PATCH /api/relawan/me — relawan mengubah profil dirinya sendiri
 // ================================================================
 export const updateMyProfile = asyncHandler(async (req: Request, res: Response) => {
-  const data = updateRelawanSchema.parse(req.body);
-  if (!req.user) throw new AppError("Belum login!", 401);
+  if (!req.user) throw new AppError("Belum login.", 401);
 
-  const relawan = await prisma.relawan.update({
-    where: { id: req.user.sub },
-    data,
+  const parsed = updateRelawanSchema.parse(req.body);
+  const relawan = await prisma.relawan.findUnique({ where: { kode: req.user.kode } });
+  if (!relawan) throw new AppError("Relawan tidak ditemukan.", 404);
+
+  const updated = await prisma.relawan.update({
+    where: { kode: relawan.kode },
+    data: {
+      ...(parsed.detail !== undefined && { detail: parsed.detail }),
+      ...(parsed.kontak !== undefined && { kontak: parsed.kontak }),
+      ...(parsed.status !== undefined && { status: parsed.status }),
+    },
   });
 
-  res.json({ success: true, data: omitPassword(relawan) });
+  return res.json({ success: true, data: omitPassword(updated) });
 });
 
 // ================================================================
-// PATCH /api/relawan/:kode/approve — dulu doPost({action:'approve'}), admin only
+// PATCH /api/relawan/:kode/approve — admin men-verifikasi relawan
 // ================================================================
 export const approveRelawan = asyncHandler(async (req: Request, res: Response) => {
-  const kode = req.params.kode.toUpperCase();
-  const relawan = await prisma.relawan.update({
+  const { kode } = req.params;
+  const relawan = await prisma.relawan.findUnique({ where: { kode } });
+  if (!relawan) throw new AppError("Relawan tidak ditemukan.", 404);
+
+  const updated = await prisma.relawan.update({
     where: { kode },
     data: { verified: true },
   });
-  res.json({ success: true, data: omitPassword(relawan) });
+
+  return res.json({ success: true, data: omitPassword(updated) });
 });
 
 // ================================================================
-// DELETE /api/relawan/:kode — dulu doPost({action:'hapus'}), admin only
+// DELETE /api/relawan/:kode — admin menghapus relawan
 // ================================================================
 export const deleteRelawan = asyncHandler(async (req: Request, res: Response) => {
-  const kode = req.params.kode.toUpperCase();
+  const { kode } = req.params;
   await prisma.relawan.delete({ where: { kode } });
-  res.json({ success: true });
+  return res.json({ success: true, message: "Data relawan berhasil dihapus" });
 });
 
 // ================================================================
-// POST /api/relawan/:kode/flag — dulu doPost({action:'flag'})
-// Publik (siapa saja bisa lapor), tapi sekarang dicatat per-IP untuk audit
-// & mencegah spam sederhana (1 IP hanya bisa flag 1x per relawan / 24 jam).
+// POST /api/relawan/:kode/flag — laporan relawan (publik)
 // ================================================================
 export const flagRelawan = asyncHandler(async (req: Request, res: Response) => {
-  const kode = req.params.kode.toUpperCase();
+  const { kode } = req.params;
   const relawan = await prisma.relawan.findUnique({ where: { kode } });
-  if (!relawan) throw new AppError("Data relawan tidak ditemukan!", 404);
+  if (!relawan) throw new AppError("Relawan tidak ditemukan.", 404);
 
-  const reporterIp = req.ip;
-  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const alreadyReported = await prisma.report.findFirst({
-    where: { relawanId: relawan.id, reporterIp, createdAt: { gte: since } },
+  const updated = await prisma.relawan.update({
+    where: { kode },
+    data: { flags: { increment: 1 } },
   });
-  if (alreadyReported) {
-    throw new AppError("Kamu sudah melaporkan relawan ini dalam 24 jam terakhir!", 429);
-  }
 
-  const [, updated] = await prisma.$transaction([
-    prisma.report.create({ data: { relawanId: relawan.id, reporterIp } }),
-    prisma.relawan.update({ where: { id: relawan.id }, data: { flags: { increment: 1 } } }),
-  ]);
-
-  res.json({ success: true, flags: updated.flags });
+  return res.json({ success: true, data: omitPassword(updated) });
 });
 
 // ================================================================
-// POST /api/relawan/:kode/reset-flag — dulu doPost({action:'resetFlag'}), admin only
+// POST /api/relawan/:kode/reset-flag — admin reset flag
 // ================================================================
 export const resetFlag = asyncHandler(async (req: Request, res: Response) => {
-  const kode = req.params.kode.toUpperCase();
-  const relawan = await prisma.relawan.update({ where: { kode }, data: { flags: 0 } });
-  // Bersihkan juga histori report supaya rate-limit flag tidak nyangkut
-  await prisma.report.deleteMany({ where: { relawanId: relawan.id } });
-  res.json({ success: true, flags: relawan.flags });
+  const { kode } = req.params;
+  const updated = await prisma.relawan.update({
+    where: { kode },
+    data: { flags: 0 },
+  });
+
+  return res.json({ success: true, data: omitPassword(updated) });
 });
